@@ -374,6 +374,13 @@ def update_user_role(user_id: int, changes: RoleChange, user: dict = Depends(req
     if user_id == user["id"] and changes.role != "admin":
         raise HTTPException(status_code=400, detail="You cannot remove your own administrator role")
     with closing(connect_db()) as connection:
+        target = connection.execute("SELECT id, role FROM users WHERE id = ?", (user_id,)).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        if target["role"] == "admin" and changes.role != "admin":
+            admin_count = connection.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
+            if admin_count <= 1:
+                raise HTTPException(status_code=400, detail="The service desk must keep at least one administrator")
         cursor = connection.execute("UPDATE users SET role = ? WHERE id = ?", (changes.role, user_id))
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="User not found")
@@ -446,7 +453,7 @@ def dashboard_summary(user: dict = Depends(get_current_user)) -> dict[str, int]:
         totals = connection.execute(
             f"""SELECT
                 SUM(CASE WHEN status != 'Resolved' AND cancelled_at IS NULL AND archived_at IS NULL THEN 1 ELSE 0 END) AS open_tickets,
-                SUM(CASE WHEN status = 'Resolved' AND updated_at >= ? THEN 1 ELSE 0 END) AS resolved_this_week,
+                SUM(CASE WHEN status = 'Resolved' AND updated_at >= ? AND archived_at IS NULL THEN 1 ELSE 0 END) AS resolved_this_week,
                 SUM(CASE WHEN status != 'Resolved' AND cancelled_at IS NULL AND archived_at IS NULL AND assignee IS NULL THEN 1 ELSE 0 END) AS unassigned_tickets,
                 SUM(CASE WHEN status = 'Waiting' AND cancelled_at IS NULL AND archived_at IS NULL THEN 1 ELSE 0 END) AS waiting_tickets,
                 SUM(CASE WHEN status != 'Resolved' AND cancelled_at IS NULL AND archived_at IS NULL AND priority = 'High' THEN 1 ELSE 0 END) AS high_priority_tickets
@@ -460,12 +467,15 @@ def dashboard_summary(user: dict = Depends(get_current_user)) -> dict[str, int]:
 def list_tickets(
     status: Literal["Open", "In progress", "Waiting", "Resolved", "Cancelled"] | None = None,
     search: str | None = Query(default=None, max_length=180),
+    archived: bool = False,
     user: dict = Depends(get_current_user),
 ) -> list[dict]:
+    if archived and user["role"] == "requester":
+        raise HTTPException(status_code=403, detail="Archived tickets are available to support staff only")
     clauses: list[str] = []
     values: list[str] = []
-    clauses.append("tickets.archived_at IS NULL")
-    if status != "Cancelled" and user["role"] != "requester":
+    clauses.append("tickets.archived_at IS NOT NULL" if archived else "tickets.archived_at IS NULL")
+    if status != "Cancelled" and user["role"] != "requester" and not archived:
         clauses.append("tickets.cancelled_at IS NULL")
     if status == "Cancelled":
         clauses.append("tickets.cancelled_at IS NOT NULL")
@@ -525,7 +535,7 @@ def cancel_ticket(ticket_pk: int, user: dict = Depends(get_current_user)) -> dic
         row = connection.execute("SELECT * FROM tickets WHERE id = ? AND requester_id = ?", (ticket_pk, user["id"])).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Ticket not found")
-        if row["status"] == "Resolved" or row["cancelled_at"]:
+        if row["status"] == "Resolved" or row["cancelled_at"] or row["archived_at"]:
             raise HTTPException(status_code=409, detail="This request can no longer be cancelled")
         connection.execute("UPDATE tickets SET cancelled_at = ?, updated_at = ? WHERE id = ?", (now, now, ticket_pk))
         connection.execute("INSERT INTO activity_events (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)", (ticket_pk, user["full_name"], "withdrew request", f"{row['code']} · {row['title']}", now))
@@ -548,7 +558,7 @@ def get_ticket(ticket_pk: int, user: dict = Depends(get_current_user)) -> dict:
 @app.get("/api/tickets/{ticket_pk}/comments", tags=["Tickets"])
 def list_ticket_comments(ticket_pk: int, user: dict = Depends(get_current_user)) -> list[dict]:
     with closing(connect_db()) as connection:
-        ticket = connection.execute("SELECT id, requester_id FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
+        ticket = connection.execute("SELECT id, requester_id, cancelled_at FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
         if ticket is None or (user["role"] == "requester" and ticket["requester_id"] != user["id"]):
             raise HTTPException(status_code=404, detail="Ticket not found")
         rows = connection.execute(
@@ -568,11 +578,13 @@ def create_ticket_comment(ticket_pk: int, comment: TicketCommentCreate, user: di
         raise HTTPException(status_code=422, detail="Reply cannot be empty")
     now = datetime.now(timezone.utc).isoformat()
     with closing(connect_db()) as connection:
-        ticket = connection.execute("SELECT id, requester_id, code, title, cancelled_at FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
+        ticket = connection.execute("SELECT id, requester_id, code, title, cancelled_at, archived_at FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
         if ticket is None or (user["role"] == "requester" and ticket["requester_id"] != user["id"]):
             raise HTTPException(status_code=404, detail="Ticket not found")
         if ticket["cancelled_at"]:
             raise HTTPException(status_code=409, detail="This request has been withdrawn and cannot receive replies")
+        if ticket["archived_at"]:
+            raise HTTPException(status_code=409, detail="Restore this ticket before adding replies")
         cursor = connection.execute(
             "INSERT INTO ticket_comments (ticket_id, user_id, body, created_at) VALUES (?, ?, ?, ?)",
             (ticket_pk, user["id"], body, now),
@@ -589,6 +601,8 @@ def create_ticket_comment(ticket_pk: int, comment: TicketCommentCreate, user: di
 @app.patch("/api/tickets/{ticket_pk}", tags=["Tickets"])
 def update_ticket(ticket_pk: int, changes: TicketUpdate, user: dict = Depends(require_staff)) -> dict:
     updates = changes.dict(exclude_unset=True)
+    if any(value is None for key, value in updates.items() if key != "assignee_id"):
+        raise HTTPException(status_code=422, detail="Status and priority cannot be empty")
     if updates.get("assignee_id") == -1:
         updates.pop("assignee_id")
     if not updates:
@@ -611,6 +625,8 @@ def update_ticket(ticket_pk: int, changes: TicketUpdate, user: dict = Depends(re
         before = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
         if before is None:
             raise HTTPException(status_code=404, detail="Ticket not found")
+        if before["archived_at"] or before["cancelled_at"]:
+            raise HTTPException(status_code=409, detail="Restore this ticket before editing it")
         cursor = connection.execute(
             f"UPDATE tickets SET {assignments} WHERE id = ?", [*updates.values(), ticket_pk]
         )
@@ -633,4 +649,36 @@ def update_ticket(ticket_pk: int, changes: TicketUpdate, user: dict = Depends(re
                 (ticket_pk, user["full_name"], action, f"{row['code']} · {row['title']}", updates["updated_at"]),
             )
         connection.commit()
+    return ticket_to_dict(row)
+
+
+@app.post("/api/tickets/{ticket_pk}/archive", tags=["Tickets"])
+def archive_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect_db()) as connection:
+        ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
+        if ticket is None:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        if ticket["archived_at"]:
+            raise HTTPException(status_code=409, detail="This ticket is already archived")
+        connection.execute("UPDATE tickets SET archived_at = ?, updated_at = ? WHERE id = ?", (now, now, ticket_pk))
+        connection.execute("INSERT INTO activity_events (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)", (ticket_pk, user["full_name"], "archived", f"{ticket['code']} · {ticket['title']}", now))
+        connection.commit()
+        row = connection.execute("SELECT tickets.*, users.full_name AS assigned_name FROM tickets LEFT JOIN users ON users.id = tickets.assignee_id WHERE tickets.id = ?", (ticket_pk,)).fetchone()
+    return ticket_to_dict(row)
+
+
+@app.post("/api/tickets/{ticket_pk}/restore", tags=["Tickets"])
+def restore_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect_db()) as connection:
+        ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
+        if ticket is None:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        if not ticket["archived_at"]:
+            raise HTTPException(status_code=409, detail="This ticket is not archived")
+        connection.execute("UPDATE tickets SET archived_at = NULL, updated_at = ? WHERE id = ?", (now, ticket_pk))
+        connection.execute("INSERT INTO activity_events (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)", (ticket_pk, user["full_name"], "restored", f"{ticket['code']} · {ticket['title']}", now))
+        connection.commit()
+        row = connection.execute("SELECT tickets.*, users.full_name AS assigned_name FROM tickets LEFT JOIN users ON users.id = tickets.assignee_id WHERE tickets.id = ?", (ticket_pk,)).fetchone()
     return ticket_to_dict(row)
