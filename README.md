@@ -26,6 +26,7 @@ A service desk application for submitting, prioritizing, assigning, and tracking
 - `POST /api/tickets` — create a ticket
 - `GET /api/tickets/{ticket_pk}` — view one ticket
 - `PATCH /api/tickets/{ticket_pk}` — update status, priority, or assignee
+- `DELETE /api/tickets/{ticket_pk}` — requester withdrawal for their own unresolved tickets, or staff archive; history is retained
 - `POST /api/tickets/{ticket_pk}/archive` and `POST /api/tickets/{ticket_pk}/restore` — archive or restore a ticket (support staff only)
 - `GET/POST /api/tickets/{ticket_pk}/comments` — read and add ticket replies
 - `GET /api/articles` — search help articles
@@ -55,4 +56,4 @@ python -m venv .venv
 .venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-The API health check is available at `http://127.0.0.1:8000/health` and interactive API docs at `http://127.0.0.1:8000/docs`.
+The API health check is available at `http://127.0.0.1:8000/health` and interactive Swagger docs at `http://127.0.0.1:8000/docs`.

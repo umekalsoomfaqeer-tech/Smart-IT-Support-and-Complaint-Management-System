@@ -258,7 +258,7 @@ function App() {
   async function cancelRequest() {
     if (!selectedTicket || !window.confirm('Withdraw this support request? Its history will remain available to the support team.')) return;
     try {
-      const cancelled = await apiRequest(`/api/tickets/${selectedTicket.ticket_pk}/cancel`, { method: 'POST' });
+      const cancelled = await apiRequest(`/api/tickets/${selectedTicket.ticket_pk}`, { method: 'DELETE' });
       setSelectedTicket(cancelled);
       setTickets((current) => current.map((ticket) => ticket.ticket_pk === cancelled.ticket_pk ? cancelled : ticket));
       setCommentError('');
@@ -271,7 +271,8 @@ function App() {
     if (!selectedTicket) return;
     const action = selectedTicket.archived_at ? 'restore' : 'archive';
     try {
-      await apiRequest(`/api/tickets/${selectedTicket.ticket_pk}/${action}`, { method: 'POST' });
+      const path = action === 'archive' ? `/api/tickets/${selectedTicket.ticket_pk}` : `/api/tickets/${selectedTicket.ticket_pk}/restore`;
+      await apiRequest(path, { method: action === 'archive' ? 'DELETE' : 'POST' });
       setSelectedTicket(null);
       await refreshDashboard();
       setToast(action === 'archive' ? 'Ticket moved to archive' : 'Ticket restored to active queue');

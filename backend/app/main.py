@@ -652,8 +652,7 @@ def update_ticket(ticket_pk: int, changes: TicketUpdate, user: dict = Depends(re
     return ticket_to_dict(row)
 
 
-@app.post("/api/tickets/{ticket_pk}/archive", tags=["Tickets"])
-def archive_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
+def archive_ticket_record(ticket_pk: int, user: dict) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     with closing(connect_db()) as connection:
         ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
@@ -666,6 +665,49 @@ def archive_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
         connection.commit()
         row = connection.execute("SELECT tickets.*, users.full_name AS assigned_name FROM tickets LEFT JOIN users ON users.id = tickets.assignee_id WHERE tickets.id = ?", (ticket_pk,)).fetchone()
     return ticket_to_dict(row)
+
+
+@app.delete(
+    "/api/tickets/{ticket_pk}",
+    tags=["Tickets"],
+    summary="Delete or withdraw a ticket",
+    description="Requesters can withdraw their own unresolved requests. Support staff can soft-delete by archiving; ticket history is retained.",
+)
+def delete_ticket(ticket_pk: int, user: dict = Depends(get_current_user)) -> dict:
+    """Withdraw a request or soft-delete a support ticket while retaining history."""
+    if user["role"] != "requester":
+        return archive_ticket_record(ticket_pk, user)
+
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect_db()) as connection:
+        ticket = connection.execute(
+            "SELECT * FROM tickets WHERE id = ? AND requester_id = ?",
+            (ticket_pk, user["id"]),
+        ).fetchone()
+        if ticket is None:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        if ticket["status"] == "Resolved" or ticket["cancelled_at"] or ticket["archived_at"]:
+            raise HTTPException(status_code=409, detail="This request can no longer be withdrawn")
+        connection.execute(
+            "UPDATE tickets SET cancelled_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, ticket_pk),
+        )
+        connection.execute(
+            "INSERT INTO activity_events (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            (ticket_pk, user["full_name"], "withdrew request", f"{ticket['code']} · {ticket['title']}", now),
+        )
+        connection.commit()
+        row = connection.execute(
+            "SELECT tickets.*, users.full_name AS assigned_name FROM tickets LEFT JOIN users ON users.id = tickets.assignee_id WHERE tickets.id = ?",
+            (ticket_pk,),
+        ).fetchone()
+    return ticket_to_dict(row)
+
+
+@app.post("/api/tickets/{ticket_pk}/archive", tags=["Tickets"])
+def archive_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
+    """Compatibility endpoint for archiving a ticket."""
+    return archive_ticket_record(ticket_pk, user)
 
 
 @app.post("/api/tickets/{ticket_pk}/restore", tags=["Tickets"])
