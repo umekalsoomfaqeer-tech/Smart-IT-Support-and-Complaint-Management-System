@@ -470,8 +470,6 @@ def list_tickets(
     archived: bool = False,
     user: dict = Depends(get_current_user),
 ) -> list[dict]:
-    if archived and user["role"] == "requester":
-        raise HTTPException(status_code=403, detail="Archived tickets are available to support staff only")
     clauses: list[str] = []
     values: list[str] = []
     clauses.append("tickets.archived_at IS NOT NULL" if archived else "tickets.archived_at IS NULL")
@@ -658,8 +656,12 @@ def archive_ticket_record(ticket_pk: int, user: dict) -> dict:
         ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
         if ticket is None:
             raise HTTPException(status_code=404, detail="Ticket not found")
+        if user["role"] == "requester" and ticket["requester_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="Ticket not found")
         if ticket["archived_at"]:
             raise HTTPException(status_code=409, detail="This ticket is already archived")
+        if ticket["cancelled_at"]:
+            raise HTTPException(status_code=409, detail="A withdrawn request cannot be archived")
         connection.execute("UPDATE tickets SET archived_at = ?, updated_at = ? WHERE id = ?", (now, now, ticket_pk))
         connection.execute("INSERT INTO activity_events (ticket_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?)", (ticket_pk, user["full_name"], "archived", f"{ticket['code']} · {ticket['title']}", now))
         connection.commit()
@@ -704,18 +706,39 @@ def delete_ticket(ticket_pk: int, user: dict = Depends(get_current_user)) -> dic
     return ticket_to_dict(row)
 
 
+@app.delete(
+    "/api/tickets/{ticket_pk}/permanent",
+    tags=["Tickets"],
+    summary="Permanently delete a ticket",
+    description="Administrator-only deletion. This permanently removes the ticket and its related comments and activity history.",
+)
+def permanently_delete_ticket(ticket_pk: int, user: dict = Depends(require_admin)) -> dict:
+    """Permanently remove a ticket and its dependent history; administrators only."""
+    with closing(connect_db()) as connection:
+        ticket = connection.execute("SELECT id, code, title FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
+        if ticket is None:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        connection.execute("DELETE FROM tickets WHERE id = ?", (ticket_pk,))
+        connection.commit()
+    return {"deleted": True, "ticket_pk": ticket_pk, "id": ticket["code"], "title": ticket["title"]}
+
+
 @app.post("/api/tickets/{ticket_pk}/archive", tags=["Tickets"])
-def archive_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
-    """Compatibility endpoint for archiving a ticket."""
+def archive_ticket(ticket_pk: int, user: dict = Depends(get_current_user)) -> dict:
+    """Archive a ticket; requesters may archive only their own tickets."""
+    if user["role"] not in ("requester", "agent", "admin"):
+        raise HTTPException(status_code=403, detail="You cannot archive this ticket")
     return archive_ticket_record(ticket_pk, user)
 
 
 @app.post("/api/tickets/{ticket_pk}/restore", tags=["Tickets"])
-def restore_ticket(ticket_pk: int, user: dict = Depends(require_staff)) -> dict:
+def restore_ticket(ticket_pk: int, user: dict = Depends(get_current_user)) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     with closing(connect_db()) as connection:
         ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_pk,)).fetchone()
         if ticket is None:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        if user["role"] == "requester" and ticket["requester_id"] != user["id"]:
             raise HTTPException(status_code=404, detail="Ticket not found")
         if not ticket["archived_at"]:
             raise HTTPException(status_code=409, detail="This ticket is not archived")

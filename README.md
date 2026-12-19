@@ -27,7 +27,8 @@ A service desk application for submitting, prioritizing, assigning, and tracking
 - `GET /api/tickets/{ticket_pk}` — view one ticket
 - `PATCH /api/tickets/{ticket_pk}` — update status, priority, or assignee
 - `DELETE /api/tickets/{ticket_pk}` — requester withdrawal for their own unresolved tickets, or staff archive; history is retained
-- `POST /api/tickets/{ticket_pk}/archive` and `POST /api/tickets/{ticket_pk}/restore` — archive or restore a ticket (support staff only)
+- `POST /api/tickets/{ticket_pk}/archive` and `POST /api/tickets/{ticket_pk}/restore` — archive or restore tickets; requesters can manage only their own tickets, while support staff can manage the team queue
+- `DELETE /api/tickets/{ticket_pk}/permanent` — administrator-only permanent deletion, including the ticket's comments and activity history
 - `GET/POST /api/tickets/{ticket_pk}/comments` — read and add ticket replies
 - `GET /api/articles` — search help articles
 - `GET /api/activity` — recent ticket events
